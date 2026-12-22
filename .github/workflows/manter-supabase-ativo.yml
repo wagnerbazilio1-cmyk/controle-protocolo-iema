@@ -1,48 +1,58 @@
-# Robô que impede o Supabase gratuito de pausar por inatividade (pausa após 7 dias sem uso).
-# Faz uma consulta leve no banco a cada 2 dias e registra a execução no repositório,
-# o que também impede o GitHub de desligar o agendamento (ele desliga após 60 dias sem atividade).
+# Robô que impede o Supabase gratuito (iema-protocolos) de pausar por falta de uso.
+# Roda na nuvem do GitHub 6 vezes por dia, mesmo com o PC desligado.
+# Chama a função keep_alive_ping, que grava no banco sem dar acesso às licenças e protocolos.
+# Se falhar, a execução fica vermelha em Actions e o GitHub avisa por e-mail.
 name: Manter Supabase ativo
 
 on:
   schedule:
-    - cron: '17 11 */2 * *'   # a cada 2 dias, 08:17 no horário de Brasília
+    - cron: '23 */4 * * *'    # a cada 4 horas
   workflow_dispatch:          # botão "Run workflow" para rodar na hora
 
 permissions:
   contents: write
 
+concurrency:
+  group: manter-supabase-ativo
+
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Consultar o banco
+      - name: Registrar atividade no banco
         env:
-          # Um projeto por linha: URL|chave publicável|tabela
-          # Para manter outros sistemas ativos, acrescente linhas aqui.
-          PROJETOS: |
-            https://egfllelbtssxiheynjyn.supabase.co|sb_publishable_Adx7Xj0zP6MGqIebsZPXsA_I76uUvT7|licencas_ambientais
+          URL: https://egfllelbtssxiheynjyn.supabase.co
+          KEY: sb_publishable_Adx7Xj0zP6MGqIebsZPXsA_I76uUvT7
         run: |
-          falhou=0
-          while IFS='|' read -r URL KEY TABELA; do
-            [ -z "$URL" ] && continue
-            code=$(curl -s -o resp.txt -w '%{http_code}' --max-time 60 \
-              "$URL/rest/v1/$TABELA?select=id&limit=1" \
-              -H "apikey: $KEY" -H "Authorization: Bearer $KEY")
-            echo "$URL → HTTP $code"
-            if [ "$code" -ge 400 ] || [ "$code" = "000" ]; then
-              cat resp.txt; echo; falhou=1
-            fi
-          done <<< "$PROJETOS"
-          exit $falhou
+          for t in 1 2 3; do
+            code=$(curl -s -o resp.txt -w '%{http_code}' --max-time 60 -X POST \
+              "$URL/rest/v1/rpc/keep_alive_ping" \
+              -H "apikey: $KEY" -H "Content-Type: application/json" \
+              -d '{"p_origem":"github"}') || true
+            echo "Tentativa $t: HTTP $code"
+            if [ "$code" = "200" ]; then echo "Banco ativo. Registro: $(cat resp.txt)"; exit 0; fi
+            cat resp.txt 2>/dev/null; echo
+            [ "$t" -lt 3 ] && sleep "${ESPERA:-60}"
+          done
+          case "$code" in
+            404) echo "::error::A função keep_alive_ping não existe no banco. Rode o arquivo 1_rodar_no_supabase.sql no SQL Editor." ;;
+            000|540) echo "::error::BANCO PAUSADO ou fora do ar. Abra https://supabase.com/dashboard/project/egfllelbtssxiheynjyn e clique em Restore/Resume project." ;;
+            *) echo "::error::O banco respondeu HTTP $code. Confira a chave e as permissões." ;;
+          esac
+          exit 1
 
       - uses: actions/checkout@v4
+        if: always()
 
-      - name: Registrar execução
+      # um registro por dia evita que o GitHub desligue o agendamento após 60 dias sem alteração
+      - name: Registrar o dia
+        if: always()
         run: |
           mkdir -p .github
-          date -u '+%Y-%m-%d %H:%M UTC' > .github/ultima-execucao.txt
+          date -u '+%Y-%m-%d' > .github/ultima-execucao.txt
           git config user.name  "robo-supabase"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .github/ultima-execucao.txt
-          git commit -m "Robô: Supabase ativo em $(date -u +%F)" || exit 0
-          git push
+          git commit -m "Robô Supabase: execução de $(date -u +%F)" || exit 0
+          git pull --rebase -q && git push
